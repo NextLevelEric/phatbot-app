@@ -63,6 +63,8 @@ export default function LiveWorkoutPage(){
  async function performWorkoutAction(action: WorkoutAction, completionTime?: string) {
    if (!session || actionLock.current || !beginAction()) return false;
    setMessage("");
+   const controller = new AbortController();
+   const timeout = window.setTimeout(() => controller.abort(), 20_000);
    try {
      const editable = session.status === "in_progress" && !session.paused_at;
      const savesNotes = editable && (action === "complete" || action === "cancel" || action === "pause");
@@ -80,7 +82,7 @@ export default function LiveWorkoutPage(){
        p_revision: session.lifecycle_revision,
        p_completion_time: completionTime ?? null,
        p_notes: notes,
-     });
+     }).abortSignal(controller.signal);
      if (error || !data) {
        setMessage(workoutActionError(action, error?.code));
        return false;
@@ -107,6 +109,7 @@ export default function LiveWorkoutPage(){
      setMessage(workoutActionError(action));
      return false;
    } finally {
+     window.clearTimeout(timeout);
      endAction();
    }
  }

@@ -341,7 +341,20 @@ try {
   await replay('20260820_006_rls_hardening.sql');
   await replay('20260904_170_live_workout_rooms_v1.sql', s => s.replace('create extension if not exists pgcrypto;', ''));
   await replay('20261007193000_workout_pause_stale_lifecycle.sql');
+  const eagerMigration = process.env.PHATBOT_PR78_MIGRATION ||
+    new URL('20261008080000_fix_train_together_eager_ambiguous_columns.sql', migrationDir);
+  let eagerSql;
+  try {
+    eagerSql = await fs.readFile(eagerMigration, 'utf8');
+  } catch (error) {
+    if (error.code !== 'ENOENT' || process.env.PHATBOT_PR78_MIGRATION) throw error;
+    console.log('Train Together Eager recovery requires PR #78. Set PHATBOT_PR78_MIGRATION to run the combined test.');
+  }
+  if (eagerSql) await db.exec(eagerSql);
+  const roomFunction = () => scalar("select pg_get_functiondef('public.get_live_workout_room_standings(uuid,public.competition_kind)'::regprocedure) as value");
+  const standingsBeforeRecovery = await roomFunction();
   await replay('20261202134856_workout_completion_recovery.sql');
+  assert.equal(await roomFunction(), standingsBeforeRecovery, 'Workout recovery must preserve the standings RPC');
   await replay('20260824_106_test_workout_sessions.sql');
   await replay('20260822_104_historical_intelligence_backfill.sql');
   // Replay the official leaderboard function. The room Beast function needs
@@ -377,6 +390,7 @@ try {
     assert.equal(await scalar('select notes as value from public.exercise_sessions where id=$1', [performed]), 'Exercise notes');
     assert.equal(await scalar('select count(*)::int as value from public.sets where exercise_session_id=$1', [skipped]), 0);
     assert.deepEqual(await transition(session, 'complete', 0), done);
+    await rejects(() => transition(session, 'cancel', 0), /Workout status changed/);
   });
 
   await test('empty cancellation can be undone in place and stale cancellation requests cannot replay', async () => {
@@ -390,6 +404,7 @@ try {
     assert.equal(undone.id, session);
     assert.equal(undone.status, 'in_progress');
     assert.deepEqual(await transition(session, 'undo', 1), undone);
+    await rejects(() => transition(session, 'resume', 1), /Workout status changed/);
     await rejects(() => transition(session, 'cancel', 0), /Workout status changed/);
     await transition(session, 'cancel', 2);
   });
@@ -411,6 +426,8 @@ try {
     await rejects(() => transition(session, 'complete', 1, '2026-09-19T16:00:00Z'), /Invalid completion time/);
     const recovered = await transition(session, 'complete', 1, '2026-09-20T16:00:00Z');
     assert.equal(new Date(recovered.completed_at).toISOString(), '2026-09-20T16:00:00.000Z');
+    assert.deepEqual(await transition(session, 'complete', 1, '2026-09-20T16:00:00Z'), recovered);
+    await rejects(() => transition(session, 'complete', 1, '2026-09-20T17:00:00Z'), /Workout status changed/);
     assert.equal(recovered.id, session);
     assert.equal(await scalar('select status::text as value from public.workout_sessions where id=$1', [active]), 'in_progress');
     assert.deepEqual(await scalar('select to_jsonb(s) as value from public.sets s where exercise_session_id=$1', [es]), before);
@@ -467,8 +484,8 @@ try {
     assert.deepEqual(await state(scheduled), after);
   });
 
-  await test('Train Together recovery keeps the original room membership and returns to its standings', async () => {
-    const session = await standalone();
+  if (eagerSql) await test('Train Together recovery keeps the original room membership and returns to its standings', async () => {
+    const session = await standalone('2026-09-20T15:30:00Z');
     await addExercise(session, 1);
     await logSet(session);
     const room = await scalar(
@@ -489,22 +506,49 @@ try {
     await transition(session, 'resume', 2);
     assert.deepEqual(await standings(), [{ workout_session_id: session, session_status: 'in_progress' }]);
     await transition(session, 'cancel', 3);
-    await transition(session, 'complete', 4);
+    const recovered = await transition(session, 'complete', 4, '2026-09-20T16:00:00Z');
+    assert.equal(new Date(recovered.completed_at).toISOString(), '2026-09-20T16:00:00.000Z');
     assert.deepEqual(await standings(), [{ workout_session_id: session, session_status: 'completed' }]);
   });
 
-  await test('a newer completion consumes the rotation turn even if it has since wrapped', async () => {
+  await test('resuming an old program workout after a full rotation keeps the current turn due', async () => {
     const historical = await selected(version.days[0]);
     await logSet(historical);
     await transition(historical, 'cancel', 0);
-    const newer = await selected(version.days[0]);
-    await complete(newer);
-    await db.query("update public.athlete_program_enrollments set next_program_day_id=$1,remaining_program_day_ids='{}' where id=$2", [version.days[0], scheduled]);
+    for (const day of version.days) {
+      assert.equal((await state(scheduled)).next_program_day_id, day);
+      await complete(await selected(day));
+    }
+    const currentTurn = await state(scheduled);
+    assert.equal(currentTurn.next_program_day_id, version.days[0]);
     await transition(historical, 'resume', 1);
     const recovered = await transition(historical, 'complete', 2);
     assert.equal(recovered.status, 'completed');
     assert.equal(recovered.program_sequence_advanced_at, null);
-    assert.equal((await state(scheduled)).next_program_day_id, version.days[0]);
+    assert.deepEqual(await state(scheduled), currentTurn);
+  });
+
+  await test('recovering a skipped optional day after wrap does not consume the new turn', async () => {
+    const optionalDay = version.days[5];
+    for (const day of version.days.slice(0, 5)) {
+      assert.equal((await state(scheduled)).next_program_day_id, day);
+      await complete(await selected(day));
+    }
+    assert.equal((await state(scheduled)).next_program_day_id, optionalDay);
+    const historical = await selected(optionalDay);
+    await logSet(historical);
+    const cancelled = await transition(historical, 'cancel', 0);
+    assert.equal(await skip((await state(scheduled)).program_cursor_revision, scheduled, optionalDay), true);
+    for (const day of version.days.slice(0, 5)) {
+      assert.equal((await state(scheduled)).next_program_day_id, day);
+      await complete(await selected(day));
+    }
+    const currentTurn = await state(scheduled);
+    assert.equal(currentTurn.next_program_day_id, optionalDay);
+    const recovered = await transition(historical, 'complete', 1);
+    assert.equal(recovered.completed_at, cancelled.cancelled_at);
+    assert.equal(recovered.program_sequence_advanced_at, null);
+    assert.deepEqual(await state(scheduled), currentTurn);
   });
 
   console.log(`All ${passed} disposable database integration scenarios passed.`);

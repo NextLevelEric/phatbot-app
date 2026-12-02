@@ -27,6 +27,8 @@ export function ActiveWorkoutActions({
   const [prompt, setPrompt] = useState<"complete" | "cancel" | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const safeButton = useRef<HTMLButtonElement>(null);
+  const promptTrigger = useRef<HTMLElement | null>(null);
+  const moreActions = useRef<HTMLElement>(null);
 
   useEffect(() => {
     const element = dialog.current;
@@ -36,6 +38,7 @@ export function ActiveWorkoutActions({
       safeButton.current?.focus();
     } else if (!prompt && element.open) {
       element.close();
+      promptTrigger.current?.focus();
     }
   }, [prompt]);
 
@@ -47,16 +50,23 @@ export function ActiveWorkoutActions({
 
   return (
     <section aria-label="Workout actions" className="sticky top-[env(safe-area-inset-top)] z-30 grid gap-2 rounded-2xl border border-zinc-700 bg-black px-3 py-3 shadow-lg">
-      <button type="button" disabled={busy || !!issue} onClick={() => setPrompt("complete")} className={primary}>Complete Workout</button>
+      <button type="button" disabled={busy || !!issue} onClick={event => {
+        promptTrigger.current = event.currentTarget;
+        setPrompt("complete");
+      }} className={primary}>Complete Workout</button>
       <div className="grid grid-cols-2 gap-2">
         <button type="button" disabled={busy} onClick={() => void submit(paused ? "resume" : "pause")} className={secondary}>
           {paused ? "Resume Workout" : "Pause Workout"}
         </button>
         <details className="relative">
-          <summary className={`flex cursor-pointer list-none items-center justify-center ${secondary}`}>More actions</summary>
+          <summary ref={moreActions} className={`flex cursor-pointer list-none items-center justify-center ${secondary}`}>More actions</summary>
           <div className="absolute right-0 top-full mt-1 grid w-44 gap-2 rounded-xl border border-zinc-700 bg-black p-2 shadow-xl">
             {!paused && <button type="button" disabled={busy} onClick={event => { event.currentTarget.closest("details")?.removeAttribute("open"); saveNotes(); }} className={secondary}>Save Notes</button>}
-            <button type="button" disabled={busy} onClick={event => { event.currentTarget.closest("details")?.removeAttribute("open"); setPrompt("cancel"); }} className={destructive}>Cancel Workout…</button>
+            <button type="button" disabled={busy} onClick={event => {
+              promptTrigger.current = moreActions.current;
+              event.currentTarget.closest("details")?.removeAttribute("open");
+              setPrompt("cancel");
+            }} className={destructive}>Cancel Workout…</button>
           </div>
         </details>
       </div>
@@ -79,6 +89,7 @@ export function ActiveWorkoutActions({
               : "This workout has no logged sets. If you cancel, you can still resume it from History."}
         </p>
         {message && <p role="status" className="mt-3 text-sm text-zinc-300">{message}</p>}
+        {busy && <p role="status" className="mt-3 text-sm text-zinc-300">Saving workout…</p>}
         <div className="mt-4 grid gap-2">
           {!issue && <button type="button" disabled={busy} onClick={() => void submit("complete")} className={primary}>{completeLabel}</button>}
           <button ref={safeButton} type="button" disabled={busy} onClick={() => setPrompt(null)} className={secondary}>{paused ? "Keep Paused" : "Keep Training"}</button>
@@ -99,12 +110,18 @@ export function CancelledWorkoutActions({
   const [timeError, setTimeError] = useState("");
   const [useCustomTime, setUseCustomTime] = useState(false);
   const needsTime = !cancelledAt || useCustomTime;
+  const title = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    if (justCancelled) title.current?.focus({ preventScroll: true });
+  }, [justCancelled]);
 
   return (
     <section className="grid gap-3 rounded-2xl border border-zinc-700 bg-zinc-950 p-5">
-      <h2 className="text-xl font-black">Workout cancelled</h2>
+      <h2 ref={title} tabIndex={-1} className="text-xl font-black">Workout cancelled</h2>
       <p className="text-sm text-zinc-300">Your logged sets and saved notes are still here.</p>
       {message && <p role="alert" className="text-sm text-zinc-200">{message}</p>}
+      {busy && <p role="status" className="text-sm text-zinc-300">Saving workout…</p>}
       {justCancelled ? (
         <button type="button" disabled={busy} onClick={() => void perform("undo")} className={primary}>Undo Cancellation</button>
       ) : (
@@ -136,17 +153,20 @@ export function CancelledWorkoutActions({
           )}
           {needsTime && (
             <label className="grid gap-2 text-sm text-zinc-300">
-              Confirm when you finished. This workout started {new Date(startedAt).toLocaleString()}.
-              <input type="datetime-local" required value={time} disabled={busy} onChange={event => setTime(event.target.value)} className="min-h-11 min-w-0 rounded-xl border border-zinc-700 bg-black px-3 text-white [color-scheme:dark]" />
+              Enter the completion date and time in your device’s time zone. This workout started {new Date(startedAt).toLocaleString()}.
+              <input type="datetime-local" required value={time} disabled={busy} aria-invalid={!!timeError} aria-describedby={timeError ? "recovery-date-error" : undefined} onChange={event => {
+                setTime(event.target.value);
+                setTimeError("");
+              }} className="min-h-11 min-w-0 rounded-xl border border-zinc-700 bg-black px-3 text-white [color-scheme:dark]" />
             </label>
           )}
-          {timeError && <p role="alert" className="text-sm text-red-300">{timeError}</p>}
+          {timeError && <p id="recovery-date-error" role="alert" className="text-sm text-red-300">{timeError}</p>}
           <button disabled={busy} className={justCancelled ? secondary : primary}>Mark as Completed</button>
         </form>
       )}
       <div className="flex flex-wrap gap-4 text-sm font-bold">
-        <Link href="/reports#cancelled-workouts" className="py-2 text-zinc-300">Workout History</Link>
-        <Link href="/" className="py-2 text-zinc-300">Go Home</Link>
+        <Link href="/reports#cancelled-workouts" className="flex min-h-11 items-center text-zinc-300">Workout History</Link>
+        <Link href="/" className="flex min-h-11 items-center text-zinc-300">Go Home</Link>
       </div>
     </section>
   );
