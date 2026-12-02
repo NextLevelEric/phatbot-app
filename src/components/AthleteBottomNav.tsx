@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { createSupabaseBrowserClient } from "@/lib/supabase";
+import { activeWorkoutChanged } from "@/features/workouts/workoutLifecycle";
 
 type NavItem = {
   href: string;
@@ -53,18 +54,26 @@ export default function AthleteBottomNav() {
   useEffect(() => {
     if (shouldHide(pathname)) return;
     let mounted = true;
+    let latestRequest = 0;
     const supabase = createSupabaseBrowserClient();
     async function resolveActiveWorkout() {
+      const request = ++latestRequest;
       const { data: { session } } = await supabase.auth.getSession();
-      if (!mounted || !session?.user) { if (mounted) setActiveWorkoutId(null); return; }
+      if (!mounted || request !== latestRequest) return;
+      if (!session?.user) { setActiveWorkoutId(null); return; }
       const { data, error } = await supabase.from("workout_sessions").select("id").eq("athlete_user_id", session.user.id).eq("status", "in_progress").order("started_at", { ascending: false }).limit(1).maybeSingle();
-      if (!mounted) return;
+      if (!mounted || request !== latestRequest) return;
       if (error) { console.warn("PHATBOT navigation could not resolve active workout", error); setActiveWorkoutId(null); return; }
       setActiveWorkoutId(data?.id ?? null);
     }
     void resolveActiveWorkout();
+    window.addEventListener(activeWorkoutChanged, resolveActiveWorkout);
     const { data: authListener } = supabase.auth.onAuthStateChange(() => { void resolveActiveWorkout(); });
-    return () => { mounted = false; authListener.subscription.unsubscribe(); };
+    return () => {
+      mounted = false;
+      window.removeEventListener(activeWorkoutChanged, resolveActiveWorkout);
+      authListener.subscription.unsubscribe();
+    };
   }, [pathname]);
 
   const trainHref = useMemo(() => activeWorkoutId ? `/sessions/${activeWorkoutId}` : "/workouts", [activeWorkoutId]);
