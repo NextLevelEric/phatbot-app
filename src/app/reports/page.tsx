@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import CancelledWorkoutHistory from "@/components/CancelledWorkoutHistory";
 import { useEffect, useMemo, useState } from "react";
 import { createSupabaseBrowserClient } from "@/lib/supabase";
 import { scoreExercisePerformance, type PerformanceSet } from "@/features/scoring/progressiveOverload";
@@ -37,6 +38,7 @@ export default function ReportsPage(){
  if(!cancelled){setWorkouts(results.reverse());setLoading(false);}}load();return()=>{cancelled=true;};},[mode,customStart,customEnd]);
  const stats=useMemo(()=>{const scored=workouts.filter(w=>w.score!==null),strength=workouts.filter(w=>w.strengthChange!==null);return{avg:scored.length?Math.round(scored.reduce((s,w)=>s+(w.score??0),0)/scored.length):null,avgStrength:strength.length?strength.reduce((s,w)=>s+(w.strengthChange??0),0)/strength.length:null};},[workouts]);
  return <main className="mx-auto flex min-h-screen max-w-2xl flex-col gap-6 px-4 py-7 sm:px-6 sm:py-10"><header><p className="text-xs font-black uppercase tracking-[.22em] text-[#ff0032]">PHATBOT History</p><h1 className="mt-2 text-3xl font-black">What did I do?</h1><p className="mt-2 text-zinc-400">Your training log first. Analytics when you want them.</p></header>
+ <CancelledWorkoutHistory />
  <div className="grid grid-cols-3 gap-2 rounded-xl border border-zinc-900 p-1.5">{([['week','This Week'],['lifetime','Lifetime'],['custom','Custom']] as [RangeMode,string][]).map(([value,label])=><button key={value} onClick={()=>setMode(value)} className={`rounded-lg px-2 py-2 text-xs font-black ${mode===value?'bg-white text-black':'text-zinc-500'}`}>{label}</button>)}</div>
  {mode==="custom"&&<section className="grid grid-cols-2 gap-3 rounded-xl border border-zinc-900 p-4"><label className="text-xs text-zinc-500">Start<input type="date" value={customStart} onChange={e=>setCustomStart(e.target.value)} className="mt-2 w-full rounded-lg border border-zinc-800 bg-black px-3 py-2 text-white"/></label><label className="text-xs text-zinc-500">End<input type="date" value={customEnd} onChange={e=>setCustomEnd(e.target.value)} className="mt-2 w-full rounded-lg border border-zinc-800 bg-black px-3 py-2 text-white"/></label></section>}
  {message&&<p className="rounded-xl border border-zinc-800 p-4 text-sm">{message}</p>}

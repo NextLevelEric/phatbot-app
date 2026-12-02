@@ -1,20 +1,17 @@
 "use client";
 
 import {useEffect,useMemo,useState} from "react";
-import {usePathname} from "next/navigation";
 import {createSupabaseBrowserClient} from "@/lib/supabase";
 import TrainTogetherCard from "@/components/TrainTogetherCard";
 
 const PRESETS=[60,90,120];
 const fmt=(s:number)=>`${Math.floor(Math.max(0,s)/60)}:${String(Math.max(0,s)%60).padStart(2,"0")}`;
-type SessionMeta={started_at:string;workout_id:string|null;workout_name_snapshot:string;paused_at:string|null;total_paused_seconds:number};
+type SessionMeta={id:string;started_at:string;workout_id:string|null;workout_name_snapshot:string;paused_at:string|null;total_paused_seconds:number};
 type Room={room_name:string|null;join_code:string;status:string};
 
-export default function LiveWorkoutMenu(){
- const pathname=usePathname();
- const sessionId=pathname.match(/^\/sessions\/([0-9a-f-]+)$/i)?.[1]??null;
+export default function LiveWorkoutMenu({session}:{session:SessionMeta}){
+ const sessionId=session.id;
  const[open,setOpen]=useState(false);
- const[session,setSession]=useState<SessionMeta|null>(null);
  const[elapsed,setElapsed]=useState(0);
  const[duration,setDuration]=useState(90);
  const[remaining,setRemaining]=useState(90);
@@ -22,8 +19,7 @@ export default function LiveWorkoutMenu(){
  const[room,setRoom]=useState<Room|null>(null);
 
  useEffect(()=>{if(!sessionId)return;let active=true;const s=createSupabaseBrowserClient();void(async()=>{
-  const[{data:sessionData},{data:{user}}]=await Promise.all([s.from("workout_sessions").select("started_at,workout_id,workout_name_snapshot,paused_at,total_paused_seconds").eq("id",sessionId).maybeSingle(),s.auth.getUser()]);
-  if(active&&sessionData)setSession(sessionData as SessionMeta);
+  const {data:{user}}=await s.auth.getUser();
   if(!user||!active)return;
   const{data:m}=await s.from("live_workout_room_members").select("room_id").eq("athlete_user_id",user.id).eq("workout_session_id",sessionId).maybeSingle();
   if(!m?.room_id||!active)return;
@@ -36,8 +32,7 @@ export default function LiveWorkoutMenu(){
  const choose=(v:number)=>{setDuration(v);setRemaining(v);setRunning(false)};
  const start=()=>{if(remaining<=0)setRemaining(duration);setRunning(true)};
 
- if(!sessionId)return null;
- return <div className="fixed bottom-24 right-4 z-50 sm:bottom-6 sm:right-6">
+ return <div className="fixed bottom-[calc(6rem+env(safe-area-inset-bottom))] right-4 z-50 sm:bottom-6 sm:right-6">
   {open&&<div className="mb-2 max-h-[calc(100dvh-9rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] w-[min(24rem,calc(100vw-2rem))] overflow-y-auto overscroll-contain rounded-2xl border border-zinc-800 bg-black/95 p-4 shadow-2xl backdrop-blur">
    <div className="flex items-center justify-between"><div><p className="text-xs font-black uppercase tracking-[.18em] text-[#ff0032]">Live Workout</p><h2 className="mt-1 text-lg font-black">Workout Tools</h2></div><button onClick={()=>setOpen(false)} className="text-sm text-zinc-500">Close</button></div>
    <div className="mt-4 rounded-xl border border-zinc-800 p-3"><div className="flex items-center justify-between"><div><p className="text-xs font-bold uppercase tracking-wider text-zinc-500">Workout Time</p><p className="mt-1 text-sm text-zinc-400">{session?.paused_at?"Paused · workout clock stopped":"Active training time"}</p></div><span className="text-2xl font-black tabular-nums">{workoutTime}</span></div></div>

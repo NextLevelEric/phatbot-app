@@ -14,11 +14,13 @@ describe("workout pause lifecycle",()=>{
     expect(migration).toContain("status='cancelled'");
   });
   it("supports explicit pause resume finish and end",()=>{
-    expect(workout).toContain("pauseWorkout");
-    expect(workout).toContain("resumeWorkout");
-    expect(workout).toContain("Pause Workout");
-    expect(workout).toContain("End Workout");
-    expect(workout).toContain('status:"completed"');
+    expect(workout).toContain('rpc("transition_my_workout"');
+    const actions = readFileSync("src/components/WorkoutLifecycleActions.tsx", "utf8");
+    expect(actions).toContain("Pause Workout");
+    expect(actions).toContain("Resume Workout");
+    expect(actions).toContain("Cancel Workout");
+    expect(actions).toContain("Undo Cancellation");
+    expect(actions).toContain("Complete Workout");
   });
   it("does not count paused wall time as workout time",()=>{
     expect(migration).toContain("total_paused_seconds");

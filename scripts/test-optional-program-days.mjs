@@ -99,7 +99,7 @@ try {
   const startOptional = (id = assignment, day = version.days[5]) => asUser(athlete, () => scalar('select public.start_my_optional_program_workout($1,$2) as value', [id, day]));
   const skip = (revision, id = assignment, day = version.days[5], user = athlete) => asUser(user, () => scalar('select public.skip_my_optional_program_day($1,$2,$3) as value', [id, day, revision]));
   async function logSet(session) {
-    const ex = await scalar('select id as value from public.exercise_sessions where workout_session_id=$1 limit 1', [session]);
+    const ex = await scalar('select id as value from public.exercise_sessions where workout_session_id=$1 order by position limit 1', [session]);
     await asUser(athlete, () => db.query('insert into public.sets(exercise_session_id,set_number,weight,reps) values($1,1,20,8)', [ex]));
   }
   async function complete(session) {
@@ -336,5 +336,220 @@ try {
     assert.equal((await state(scheduled)).next_program_day_id, version.days[1]);
     assert.deepEqual((await state(scheduled)).remaining_program_day_ids, version.days.slice(1));
   });
+  await replay('20260818_003_coach_invitations.sql');
+  await replay('20260819_004_coach_workout_feedback.sql');
+  await replay('20260820_006_rls_hardening.sql');
+  await replay('20260904_170_live_workout_rooms_v1.sql', s => s.replace('create extension if not exists pgcrypto;', ''));
+  await replay('20261007193000_workout_pause_stale_lifecycle.sql');
+  const eagerMigration = process.env.PHATBOT_PR78_MIGRATION ||
+    new URL('20261008080000_fix_train_together_eager_ambiguous_columns.sql', migrationDir);
+  let eagerSql;
+  try {
+    eagerSql = await fs.readFile(eagerMigration, 'utf8');
+  } catch (error) {
+    if (error.code !== 'ENOENT' || process.env.PHATBOT_PR78_MIGRATION) throw error;
+    console.log('Train Together Eager recovery requires PR #78. Set PHATBOT_PR78_MIGRATION to run the combined test.');
+  }
+  if (eagerSql) await db.exec(eagerSql);
+  const roomFunction = () => scalar("select pg_get_functiondef('public.get_live_workout_room_standings(uuid,public.competition_kind)'::regprocedure) as value");
+  const standingsBeforeRecovery = await roomFunction();
+  await replay('20261202134856_workout_completion_recovery.sql');
+  assert.equal(await roomFunction(), standingsBeforeRecovery, 'Workout recovery must preserve the standings RPC');
+  await replay('20260824_106_test_workout_sessions.sql');
+  await replay('20260822_104_historical_intelligence_backfill.sql');
+  // Replay the official leaderboard function. The room Beast function needs
+  // additional fixture schema and isn't called by the room Eager Beaver test.
+  await replay('20261002130000_exclude_assisted_sets_from_beast.sql', s =>
+    s.split('create or replace function public.get_live_workout_room_beast')[0]);
+
+  const transition = (session, action, revision, time = null, notes = null, user = athlete, role = 'authenticated') =>
+    asUser(user, () => scalar(
+      'select public.transition_my_workout($1,$2,$3,$4,$5) as value',
+      [session, action, revision, time, notes],
+    ), role);
+  const standalone = (startedAt = new Date().toISOString()) => asUser(athlete, () => scalar(
+    "insert into public.workout_sessions(athlete_user_id,workout_name_snapshot,started_at) values($1,'Fixture workout',$2) returning id as value",
+    [athlete, startedAt],
+  ));
+  const addExercise = (session, position) => asUser(athlete, () => scalar(
+    "insert into public.exercise_sessions(workout_session_id,exercise_id,exercise_name_snapshot,position) values($1,$2,'Fixture curl',$3) returning id as value",
+    [session, exercise, position],
+  ));
+
+  await test('normal completion saves notes, preserves skipped exercises and is idempotent', async () => {
+    const session = await standalone();
+    const performed = await addExercise(session, 1);
+    const skipped = await addExercise(session, 2);
+    const notes = { workout: "Workout notes", exercises: [{ id: performed, notes: "Exercise notes" }] };
+    await rejects(() => transition(session, 'complete', 0, null, notes), /Log at least one set/);
+    assert.equal(await scalar('select notes as value from public.exercise_sessions where id=$1', [performed]), null);
+    await logSet(session);
+    const done = await transition(session, 'complete', 0, null, notes);
+    assert.equal(done.status, 'completed');
+    assert.equal(done.notes, notes.workout);
+    assert.equal(await scalar('select notes as value from public.exercise_sessions where id=$1', [performed]), 'Exercise notes');
+    assert.equal(await scalar('select count(*)::int as value from public.sets where exercise_session_id=$1', [skipped]), 0);
+    assert.deepEqual(await transition(session, 'complete', 0), done);
+    await rejects(() => transition(session, 'cancel', 0), /Workout status changed/);
+  });
+
+  await test('empty cancellation can be undone in place and stale cancellation requests cannot replay', async () => {
+    const session = await standalone();
+    const cancelled = await transition(session, 'cancel', 0);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.ok(cancelled.cancelled_at);
+    assert.deepEqual(await transition(session, 'cancel', 0), cancelled);
+    await rejects(() => transition(session, 'complete', 1), /Log at least one set/);
+    const undone = await transition(session, 'undo', 1);
+    assert.equal(undone.id, session);
+    assert.equal(undone.status, 'in_progress');
+    assert.deepEqual(await transition(session, 'undo', 1), undone);
+    await rejects(() => transition(session, 'resume', 1), /Workout status changed/);
+    await rejects(() => transition(session, 'cancel', 0), /Workout status changed/);
+    await transition(session, 'cancel', 2);
+  });
+
+  await test('legacy recovery requires an explicit date and preserves the original set and notes alongside an active workout', async () => {
+    const session = await standalone('2026-09-20T15:30:00Z');
+    const es = await addExercise(session, 1);
+    await asUser(athlete, () => db.query(
+      "insert into public.sets(exercise_session_id,set_number,weight,reps,notes) values($1,1,42,13,'Set notes')", [es],
+    ));
+    const before = await scalar('select to_jsonb(s) as value from public.sets s where exercise_session_id=$1', [es]);
+    await asUser(athlete, () => db.query("update public.workout_sessions set status='cancelled' where id=$1", [session]));
+    const active = await standalone();
+    await rejects(() => standalone(), /Another workout is already active/);
+    await rejects(() => transition(session, 'resume', 1), /Another workout is already active/);
+    await rejects(() => transition(session, 'complete', 1, null, null, other), /Workout unavailable/);
+    await rejects(() => transition(session, 'complete', 1, null, null, null, 'anon'), /permission denied/);
+    await rejects(() => transition(session, 'complete', 1), /Invalid completion time/);
+    await rejects(() => transition(session, 'complete', 1, '2026-09-19T16:00:00Z'), /Invalid completion time/);
+    const recovered = await transition(session, 'complete', 1, '2026-09-20T16:00:00Z');
+    assert.equal(new Date(recovered.completed_at).toISOString(), '2026-09-20T16:00:00.000Z');
+    assert.deepEqual(await transition(session, 'complete', 1, '2026-09-20T16:00:00Z'), recovered);
+    await rejects(() => transition(session, 'complete', 1, '2026-09-20T17:00:00Z'), /Workout status changed/);
+    assert.equal(recovered.id, session);
+    assert.equal(await scalar('select status::text as value from public.workout_sessions where id=$1', [active]), 'in_progress');
+    assert.deepEqual(await scalar('select to_jsonb(s) as value from public.sets s where exercise_session_id=$1', [es]), before);
+
+    const score = { workout_session_id: session, score: 1, scored_exercise_count: 1, progression_count: 1,
+      neutral_count: 0, regression_count: 0, baseline_count: 0 };
+    const exerciseScore = { workout_session_id: session, exercise_session_id: es, result: 'progression', score: 1 };
+    const record = { exercise_id: exercise, exercise_session_id: es, set_id: before.id, pr_type: 'heaviest_weight',
+      weight: 42, reps: 13, achieved_at: recovered.completed_at };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await asUser(athlete, () => db.query('select public.backfill_athlete_training_intelligence($1,$2,$3,$4)', [
+        athlete, JSON.stringify([exerciseScore]), JSON.stringify([score]), JSON.stringify([record]),
+      ]));
+    }
+    assert.equal(await scalar('select count(*)::int as value from public.workout_scores where workout_session_id=$1', [session]), 1);
+    assert.equal(await scalar('select count(*)::int as value from public.personal_records where exercise_session_id=$1', [es]), 1);
+    const historicalDay = await scalar(
+      "insert into public.competition_periods(competition,cadence,period_start,period_end,reconcile_at) values('eager_beaver','daily','2026-09-20','2026-09-21','2026-09-22') returning id as value",
+    );
+    await db.query('select public.phatbot_rebuild_competition_period($1)', [historicalDay]);
+    assert.equal(await scalar('select count(*)::int as value from public.competition_entries where period_id=$1 and athlete_user_id=$2', [historicalDay, athlete]), 1);
+    await db.query("update public.competition_periods set status='finalized' where id=$1", [historicalDay]);
+    await rejects(() => db.query('select public.phatbot_rebuild_competition_period($1)', [historicalDay]), /immutable/);
+    await transition(active, 'cancel', 0);
+  });
+
+  await test('resuming a historical session grants a new inactivity window and undo preserves a pause', async () => {
+    const session = await standalone('2026-09-20T15:30:00Z');
+    await addExercise(session, 1);
+    await logSet(session);
+    await transition(session, 'cancel', 0);
+    assert.equal((await transition(session, 'resume', 1)).status, 'in_progress');
+    assert.deepEqual(await asUser(athlete, () => rows('select * from public.reconcile_my_stale_workouts()')), []);
+    const paused = await transition(session, 'pause', 2);
+    await transition(session, 'cancel', 3);
+    const undone = await transition(session, 'undo', 4);
+    assert.equal(undone.paused_at, paused.paused_at);
+    const completed = await transition(session, 'complete', 5);
+    assert.equal(completed.status, 'completed');
+    assert.equal(completed.paused_at, null);
+  });
+
+  await test('recovering a cancelled program workout advances the existing cursor once', async () => {
+    const session = await selected(version.days[1]);
+    await logSet(session);
+    const cancelled = await transition(session, 'cancel', 0);
+    const before = await state(scheduled);
+    const recovered = await transition(session, 'complete', 1);
+    assert.equal(recovered.completed_at, cancelled.cancelled_at);
+    assert.ok(recovered.program_sequence_advanced_at);
+    const after = await state(scheduled);
+    assert.notEqual(after.next_program_day_id, before.next_program_day_id);
+    assert.deepEqual(await transition(session, 'complete', 1), recovered);
+    assert.deepEqual(await state(scheduled), after);
+  });
+
+  if (eagerSql) await test('Train Together recovery keeps the original room membership and returns to its standings', async () => {
+    const session = await standalone('2026-09-20T15:30:00Z');
+    await addExercise(session, 1);
+    await logSet(session);
+    const room = await scalar(
+      'insert into public.live_workout_rooms(host_user_id,host_session_id) values($1,$2) returning id as value',
+      [athlete, session],
+    );
+    await db.query(
+      'insert into public.live_workout_room_members(room_id,athlete_user_id,workout_session_id) values($1,$2,$3)',
+      [room, athlete, session],
+    );
+    const standings = () => asUser(athlete, () => rows(
+      "select workout_session_id,session_status from public.get_live_workout_room_standings($1,'eager_beaver')",
+      [room],
+    ));
+    await transition(session, 'pause', 0);
+    assert.deepEqual(await standings(), []);
+    await transition(session, 'cancel', 1);
+    await transition(session, 'resume', 2);
+    assert.deepEqual(await standings(), [{ workout_session_id: session, session_status: 'in_progress' }]);
+    await transition(session, 'cancel', 3);
+    const recovered = await transition(session, 'complete', 4, '2026-09-20T16:00:00Z');
+    assert.equal(new Date(recovered.completed_at).toISOString(), '2026-09-20T16:00:00.000Z');
+    assert.deepEqual(await standings(), [{ workout_session_id: session, session_status: 'completed' }]);
+  });
+
+  await test('resuming an old program workout after a full rotation keeps the current turn due', async () => {
+    const historical = await selected(version.days[0]);
+    await logSet(historical);
+    await transition(historical, 'cancel', 0);
+    for (const day of version.days) {
+      assert.equal((await state(scheduled)).next_program_day_id, day);
+      await complete(await selected(day));
+    }
+    const currentTurn = await state(scheduled);
+    assert.equal(currentTurn.next_program_day_id, version.days[0]);
+    await transition(historical, 'resume', 1);
+    const recovered = await transition(historical, 'complete', 2);
+    assert.equal(recovered.status, 'completed');
+    assert.equal(recovered.program_sequence_advanced_at, null);
+    assert.deepEqual(await state(scheduled), currentTurn);
+  });
+
+  await test('recovering a skipped optional day after wrap does not consume the new turn', async () => {
+    const optionalDay = version.days[5];
+    for (const day of version.days.slice(0, 5)) {
+      assert.equal((await state(scheduled)).next_program_day_id, day);
+      await complete(await selected(day));
+    }
+    assert.equal((await state(scheduled)).next_program_day_id, optionalDay);
+    const historical = await selected(optionalDay);
+    await logSet(historical);
+    const cancelled = await transition(historical, 'cancel', 0);
+    assert.equal(await skip((await state(scheduled)).program_cursor_revision, scheduled, optionalDay), true);
+    for (const day of version.days.slice(0, 5)) {
+      assert.equal((await state(scheduled)).next_program_day_id, day);
+      await complete(await selected(day));
+    }
+    const currentTurn = await state(scheduled);
+    assert.equal(currentTurn.next_program_day_id, optionalDay);
+    const recovered = await transition(historical, 'complete', 1);
+    assert.equal(recovered.completed_at, cancelled.cancelled_at);
+    assert.equal(recovered.program_sequence_advanced_at, null);
+    assert.deepEqual(await state(scheduled), currentTurn);
+  });
+
   console.log(`All ${passed} disposable database integration scenarios passed.`);
 } finally { await db.close(); }
